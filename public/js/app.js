@@ -13,12 +13,12 @@
         thread: $("thread"), form: $("chatForm"), input: $("messageInput"), send: $("sendBtn"),
         drawer: $("drawer"), drawerClose: $("drawerClose"),
         noteForm: $("noteForm"), noteInput: $("noteInput"), notes: $("notes"),
-        toast: $("toast"),
+        toast: $("toast"), model: $("modelSelect"),
     };
 
     const KEYS = {
         convs: "recall_conversations", notes: "recall_notes", active: "recall_active",
-        theme: "recall_theme", access: "recall_access",
+        theme: "recall_theme", access: "recall_access", model: "recall_model",
     };
     const MAX_NOTES = 50;
     const DEFAULT_TITLE = "New chat";
@@ -28,6 +28,8 @@
         notes: [],           // [{id, content}]
         activeId: null,
         configured: true,
+        providers: { gemini: { configured: false, model: "" }, huggingface: { configured: false, models: [] } },
+        choice: { provider: "gemini", model: "" },
         busy: false,
         controller: null,
     };
@@ -419,6 +421,7 @@
         els.send.classList.toggle("busy", state.busy);
         els.send.setAttribute("aria-label", state.busy ? "Stop generating" : "Send message");
         els.send.disabled = !state.busy && (!state.configured || !els.input.value.trim());
+        els.model.disabled = state.busy;
     }
 
     function autoResize() {
@@ -464,7 +467,12 @@
         const send = (code) => fetch("/api/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json", ...(code ? { "X-Access-Code": code } : {}) },
-            body: JSON.stringify({ messages, notes: state.notes.map((n) => n.content) }),
+            body: JSON.stringify({
+                messages,
+                notes: state.notes.map((n) => n.content),
+                provider: state.choice.provider,
+                model: state.choice.model,
+            }),
             signal,
         });
         let res = await send(store.get(KEYS.access));
@@ -542,7 +550,8 @@
                         full += evt.text;
                         if (!frame) frame = requestAnimationFrame(paint);
                     } else if (evt.type === "model") {
-                        setStatus(true, evt.model);
+                        state.providers.gemini.model = evt.model;
+                        buildModelPicker();
                     } else if (evt.type === "error") {
                         failed = evt.message;
                     }
@@ -622,6 +631,56 @@
     function openSidebar() { els.sidebar.classList.add("open"); els.scrim.hidden = false; }
     function closeSidebar() { els.sidebar.classList.remove("open"); els.scrim.hidden = true; }
 
+    function shortName(id) { return id.includes("/") ? id.split("/").pop() : id; }
+
+    function buildModelPicker() {
+        const { gemini, huggingface } = state.providers;
+        const options = [];
+        if (gemini.configured) options.push({ provider: "gemini", model: gemini.model, label: gemini.model, group: "Google Gemini" });
+        if (huggingface.configured) {
+            huggingface.models.forEach((m) => options.push({ provider: "huggingface", model: m, label: shortName(m), group: "Hugging Face" }));
+        }
+        const saved = store.get(KEYS.model) || "";
+        const key = (o) => `${o.provider}::${o.model}`;
+        let pick = options.find((o) => key(o) === saved)
+            || options.find((o) => o.provider === state.choice.provider && o.provider === "huggingface" && o.model === state.choice.model)
+            || options.find((o) => o.provider === "gemini")
+            || options[0];
+        // Gemini's model name can change on fallback; keep it selected.
+        if (!pick && options.length) pick = options[0];
+
+        els.model.innerHTML = "";
+        for (const group of ["Google Gemini", "Hugging Face"]) {
+            const items = options.filter((o) => o.group === group);
+            if (!items.length) continue;
+            const og = document.createElement("optgroup");
+            og.label = group;
+            items.forEach((o) => {
+                const opt = document.createElement("option");
+                opt.value = key(o);
+                opt.textContent = o.label;
+                opt.title = o.model;
+                og.appendChild(opt);
+            });
+            els.model.appendChild(og);
+        }
+        els.model.hidden = options.length === 0;
+        if (pick) {
+            els.model.value = key(pick);
+            state.choice = { provider: pick.provider, model: pick.model };
+            setStatus(true, `${pick.group === "Hugging Face" ? "Hugging Face" : "Gemini"} · ${shortName(pick.model)}`);
+        }
+    }
+
+    els.model.addEventListener("change", () => {
+        const [provider, ...rest] = els.model.value.split("::");
+        state.choice = { provider, model: rest.join("::") };
+        store.set(KEYS.model, els.model.value);
+        const name = provider === "huggingface" ? "Hugging Face" : "Gemini";
+        setStatus(true, `${name} · ${shortName(state.choice.model)}`);
+        toast(`Now using ${shortName(state.choice.model)}. Your chat history carries over.`);
+    });
+
     function showBanner(html) {
         els.banner.hidden = false;
         els.banner.innerHTML = html;
@@ -699,12 +758,13 @@
 
         try {
             const health = await getJson("/api/health");
+            state.providers = health.providers;
             state.configured = health.configured;
             if (health.configured) {
-                setStatus(true, health.model);
+                buildModelPicker();
             } else {
                 setStatus(false, "No API key");
-                showBanner("No API key found. Set <code>GEMINI_API_KEY</code> (in your <code>.env</code> file locally, or in Vercel's environment variables), then restart or redeploy.");
+                showBanner("No API key found. Set <code>GEMINI_API_KEY</code> and/or <code>HF_TOKEN</code> (in your <code>.env</code> file locally, or in Vercel's environment variables), then restart or redeploy.");
             }
         } catch (err) {
             // Keep sending enabled so the real error shows up when you try.

@@ -15,6 +15,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+import httpx
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, redirect, request, send_from_directory, stream_with_context
 
@@ -28,6 +29,11 @@ load_dotenv(BASE_DIR / ".env")
 APP_NAME = "Recall"
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-2.5-flash"
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+HF_URL = os.getenv("HF_BASE_URL", "https://router.huggingface.co/v1").rstrip("/") + "/chat/completions"
+# Comma-separated Hugging Face model IDs offered in the picker (first one is the default).
+HF_MODELS = [m.strip() for m in os.getenv(
+    "HF_MODELS", "meta-llama/Llama-3.3-70B-Instruct,Qwen/Qwen2.5-72B-Instruct").split(",") if m.strip()]
 ACCESS_CODE = os.getenv("ACCESS_CODE", "").strip()  # optional: protects a public deployment
 ON_VERCEL = bool(os.getenv("VERCEL"))
 
@@ -77,11 +83,37 @@ def error_status(exc: Exception):
     return code if isinstance(code, int) else None
 
 
-def friendly_error(exc: Exception) -> str:
-    """Turn an SDK exception into a message that says how to fix it."""
+class ProviderError(Exception):
+    """An error returned by the Hugging Face API."""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def friendly_error(exc: Exception, provider: str = "gemini", model: str = "") -> str:
+    """Turn an exception into a message that says how to fix it."""
     text = str(exc)
     low = text.lower()
     status = error_status(exc)
+    if provider == "huggingface":
+        if status in (401, 403):
+            return ("Hugging Face rejected the token. Check HF_TOKEN, and that the token has the "
+                    "'Make calls to Inference Providers' permission.")
+        if status == 402:
+            return "Your Hugging Face inference credits are used up. Check your billing at huggingface.co/settings/billing."
+        if status in (400, 404, 422):
+            return (f"Hugging Face couldn't run '{model}': {text[:200]} "
+                    "Pick another model, or change HF_MODELS to one that is available for inference.")
+        if status == 429:
+            return "Hugging Face rate limit reached. Wait a minute and try again."
+        if status in (500, 502, 503, 504):
+            return "That Hugging Face model is busy or loading. Try again in a moment, or pick another model."
+        if isinstance(exc, httpx.TimeoutException):
+            return "Hugging Face took too long to answer. Try again or pick a smaller model."
+        if isinstance(exc, httpx.HTTPError):
+            return "Couldn't reach Hugging Face. Check your internet connection and try again."
+        return f"Hugging Face returned an error: {text[:300]}"
     if "api key not valid" in low or "api_key_invalid" in low or status in (401, 403):
         return ("Google rejected the API key. Check GEMINI_API_KEY and make sure the key "
                 "is active in Google AI Studio.")
@@ -144,8 +176,8 @@ def build_system(notes) -> str:
     return system
 
 
-def build_contents(raw):
-    """Validate the conversation the browser sent and turn it into Gemini contents."""
+def normalize_history(raw):
+    """Validate the conversation the browser sent: a list of (role, text) ending with the user's turn."""
     items = []
     for m in (raw if isinstance(raw, list) else [])[-MAX_HISTORY_MESSAGES:]:
         if not isinstance(m, dict):
@@ -157,7 +189,7 @@ def build_contents(raw):
     # Drop the oldest turns first if the conversation is very long.
     while len(items) > 1 and sum(len(c) for _, c in items) > MAX_HISTORY_CHARS:
         items.pop(0)
-    # A conversation sent to Gemini must begin with a user turn.
+    # A conversation must begin with a user turn.
     while items and items[0][0] != "user":
         items.pop(0)
 
@@ -171,7 +203,76 @@ def build_contents(raw):
 
     if not merged or merged[-1][0] != "user":
         return None
-    return [types.Content(role=r, parts=[types.Part.from_text(text=t)]) for r, t in merged]
+    return [(r, t) for r, t in merged]
+
+
+def gemini_stream(history, system):
+    """Yield events {'type': 'delta'|'model', ...} from Gemini."""
+    global _active_model
+    contents = [types.Content(role=r, parts=[types.Part.from_text(text=t)]) for r, t in history]
+    config = types.GenerateContentConfig(system_instruction=system, temperature=0.7)
+    got_text = False
+    tried_fallback = False
+    while True:
+        try:
+            for chunk in client.models.generate_content_stream(
+                    model=_active_model, contents=contents, config=config):
+                if chunk.text:
+                    got_text = True
+                    yield {"type": "delta", "text": chunk.text}
+            return
+        except Exception as exc:
+            if not got_text and not tried_fallback and is_model_missing(exc):
+                tried_fallback = True
+                fallback = pick_fallback_model()
+                if fallback and fallback != _active_model:
+                    app.logger.warning("Model %s not found; switching to %s", _active_model, fallback)
+                    _active_model = fallback
+                    yield {"type": "model", "model": fallback}
+                    continue
+            raise
+
+
+def hf_error_text(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+        err = body.get("error", body) if isinstance(body, dict) else body
+        if isinstance(err, dict):
+            err = err.get("message") or json.dumps(err)
+        return str(err)[:300]
+    except ValueError:
+        return response.text[:300] or f"HTTP {response.status_code}"
+
+
+def hf_stream(history, system, model):
+    """Yield events from Hugging Face Inference Providers (OpenAI-compatible, streamed)."""
+    messages = [{"role": "system", "content": system}]
+    messages += [{"role": "assistant" if r == "model" else "user", "content": t} for r, t in history]
+    payload = {"model": model, "messages": messages, "stream": True,
+               "temperature": 0.7, "max_tokens": 4096}
+    headers = {"Authorization": f"Bearer {HF_TOKEN}"}
+    with httpx.stream("POST", HF_URL, json=payload, headers=headers,
+                      timeout=httpx.Timeout(30.0, read=120.0)) as response:
+        if response.status_code >= 400:
+            response.read()
+            raise ProviderError(response.status_code, hf_error_text(response))
+        for line in response.iter_lines():
+            if not line.startswith("data:"):
+                continue
+            body = line[5:].strip()
+            if body == "[DONE]":
+                break
+            try:
+                obj = json.loads(body)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and obj.get("error"):
+                err = obj["error"]
+                raise ProviderError(500, err.get("message", str(err)) if isinstance(err, dict) else str(err))
+            for choice in (obj.get("choices") or []):
+                text = (choice.get("delta") or {}).get("content")
+                if text:
+                    yield {"type": "delta", "text": text}
 
 
 # --------------------------------------------------------------------------
@@ -197,9 +298,12 @@ if not ON_VERCEL:
 def health():
     return jsonify({
         "status": "ok",
-        "configured": client is not None,
-        "model": _active_model,
+        "configured": client is not None or bool(HF_TOKEN),
         "locked": bool(ACCESS_CODE),
+        "providers": {
+            "gemini": {"configured": client is not None, "model": _active_model},
+            "huggingface": {"configured": bool(HF_TOKEN), "models": HF_MODELS},
+        },
     })
 
 
@@ -227,54 +331,52 @@ def list_models():
 
 @app.post("/api/chat")
 def chat():
-    global _active_model
-
     if not authorized():
         return denied()
-    if client is None:
-        return jsonify({"error": "No API key found. Set GEMINI_API_KEY and restart (or redeploy)."}), 503
 
     data = request.get_json(silent=True) or {}
-    contents = build_contents(data.get("messages"))
-    if contents is None:
+    history = normalize_history(data.get("messages"))
+    if history is None:
         return jsonify({"error": "Type a message first."}), 400
     system = build_system(data.get("notes"))
 
+    provider = data.get("provider") or ("gemini" if client is not None else "huggingface")
+    model = ""
+    if provider == "huggingface":
+        if not HF_TOKEN:
+            return jsonify({"error": "No Hugging Face token found. Set HF_TOKEN and restart (or redeploy)."}), 503
+        model = data.get("model") or (HF_MODELS[0] if HF_MODELS else "")
+        if model not in HF_MODELS:
+            return jsonify({"error": "That model isn't enabled. Add it to HF_MODELS."}), 400
+
+        def source():
+            return hf_stream(history, system, model)
+    elif provider == "gemini":
+        if client is None:
+            return jsonify({"error": "No API key found. Set GEMINI_API_KEY and restart (or redeploy)."}), 503
+
+        def source():
+            return gemini_stream(history, system)
+    else:
+        return jsonify({"error": "Unknown provider."}), 400
+
     @stream_with_context
     def generate():
-        global _active_model
         got_text = False
-        tried_fallback = False
         try:
-            config = types.GenerateContentConfig(system_instruction=system, temperature=0.7)
-            while True:
-                try:
-                    for chunk in client.models.generate_content_stream(
-                            model=_active_model, contents=contents, config=config):
-                        text = chunk.text
-                        if text:
-                            got_text = True
-                            yield sse({"type": "delta", "text": text})
-                    break
-                except Exception as exc:
-                    if not got_text and not tried_fallback and is_model_missing(exc):
-                        tried_fallback = True
-                        fallback = pick_fallback_model()
-                        if fallback and fallback != _active_model:
-                            app.logger.warning("Model %s not found; switching to %s", _active_model, fallback)
-                            _active_model = fallback
-                            yield sse({"type": "model", "model": fallback})
-                            continue
-                    raise
+            for event in source():
+                if event["type"] == "delta":
+                    got_text = True
+                yield sse(event)
             if got_text:
                 yield sse({"type": "done"})
             else:
                 yield sse({"type": "error", "message":
-                           "Gemini returned an empty reply, which usually means a safety filter "
+                           "The model returned an empty reply, which can mean a safety filter "
                            "blocked it. Try rephrasing your message."})
         except Exception as exc:
-            app.logger.exception("Gemini request failed")
-            yield sse({"type": "error", "message": friendly_error(exc)})
+            app.logger.exception("%s request failed", provider)
+            yield sse({"type": "error", "message": friendly_error(exc, provider, model)})
 
     return Response(
         generate(),
@@ -284,8 +386,8 @@ def chat():
 
 
 if __name__ == "__main__":
-    if client is None:
-        print("\n  No GEMINI_API_KEY found. The app will open, but chat is disabled.\n"
+    if client is None and not HF_TOKEN:
+        print("\n  No GEMINI_API_KEY or HF_TOKEN found. The app will open, but chat is disabled.\n"
               "  Copy .env.example to .env, add your key, then restart.\n")
     app.run(debug=os.getenv("FLASK_DEBUG", "0") == "1", host="127.0.0.1",
             port=int(os.getenv("PORT", "5000")), threaded=True)
