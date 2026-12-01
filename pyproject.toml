@@ -1,0 +1,12 @@
+[project]
+name = "recall-chatbot"
+version = "1.0.0"
+description = "Gemini chatbot with memory"
+# Local development: Python 3.11+. Vercel runs 3.12 (3.11 is not offered there).
+requires-python = ">=3.11"
+# Vercel reads dependencies from this file, so they must be listed here.
+dependencies = [
+    "Flask>=3.1,<4",
+    "google-genai>=1.30,<2",
+    "python-dotenv>=1.1,<2",
+]
